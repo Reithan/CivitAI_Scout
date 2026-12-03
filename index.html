@@ -317,8 +317,9 @@
 
                     // Flatten and enrich data
                     const flattened = [];
-                    const typeSet = new Set(availableTypes);
-                    const baseModelSet = new Set(availableBaseModels);
+                    // Values seen in this result set; merged into the current dropdown options below.
+                    const typeSet = new Set();
+                    const baseModelSet = new Set();
                     const seenModelIds = new Set(); // Track seen models to avoid duplicates
 
                     allItems.forEach(model => {
@@ -383,11 +384,12 @@
                         }
                     });
 
-                    // Update available options (merge with defaults to keep accumulating)
-                    const newTypes = Array.from(typeSet);
-                    const newBaseModels = Array.from(baseModelSet).sort();
-                    setAvailableTypes(newTypes);
-                    setAvailableBaseModels(newBaseModels);
+                    // Merge into the *current* options via functional updates. Reading
+                    // availableTypes/availableBaseModels here would use this callback's stale
+                    // closure (they aren't deps), discarding the enums.json list and earlier
+                    // searches' additions.
+                    setAvailableTypes(prev => Array.from(new Set([...prev, ...typeSet])));
+                    setAvailableBaseModels(prev => Array.from(new Set([...prev, ...baseModelSet])).sort());
 
                     setResults(sortResults(flattened, sortBy));
                 } catch (err) {
