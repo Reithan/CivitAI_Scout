@@ -183,7 +183,11 @@
                 'Other': 'Other'
             };
 
-            const defaultBaseModels = ['Aura Flow', 'Chroma', 'CogVideoX', 'Flux .1 D', 'Flux .1 Kontext', 'Flux .1 Krea', 'Flux .1 S', 'Flux .2 D', 'HiDream', 'Hunyuan 1', 'Hunyuan Video', 'Illustrious', 'Kolors', 'LTXV', 'Lumina', 'Mochi', 'NoobAI', 'PixArt α', 'PixArt Σ', 'Pony V7', 'Pony', 'Qwen', 'SD 1.4', 'SD 1.5 Hype', 'SD 1.5 LCM', 'SD 1.5', 'SD 2.0', 'SD 2.1', 'SDXL 1.0', 'SDXL Hyper', 'SDXL Lightning', 'Wan Video 1.3B t2v', 'Wan Video 14B t2v', 'Wan Video 2.2 I2V-A14B', 'Wan Video 2.2 T2V-A14B', 'Wan Video 2.5 I2V', 'Wan Video 2.5 T2V', 'Z Image Turbo', 'Other'];
+            // Fallback only, used when enums.json can't load (e.g. index.html opened via file://).
+            // Values must match CivitAI's exact baseModel strings or the API filter matches nothing.
+            // Snapshot 2026-12-03 of CivitAI's non-hidden baseModelRecords
+            // (packages/civitai-shared/src/basemodel.constants.ts in civitai/civitai).
+            const defaultBaseModels = ['ACE Audio', 'Anima', 'AuraFlow', 'Boogu', 'Chroma', 'CogVideoX', 'Ernie', 'Fibo 2.0', 'Flux 3 Video', 'Flux.1 D', 'Flux.1 Kontext', 'Flux.1 Krea', 'Flux.1 S', 'Flux.2 D', 'Flux.2 Klein 4B', 'Flux.2 Klein 4B-base', 'Flux.2 Klein 9B', 'Flux.2 Klein 9B-base', 'Flux.3', 'Flux.3 Klein', 'Flux.3 Klein-base', 'Grok', 'HappyHorse', 'HiDream', 'HiDream-O1', 'Hunyuan 1', 'Hunyuan Video', 'Ideogram 4.0', 'Illustrious', 'Kolors', 'Krea 2', 'Krea 2 Turbo', 'Lens', 'LTXV', 'LTXV 2.3', 'LTXV 2.5', 'LTXV2', 'Lumina', 'MageFlow', 'MAI', 'Ming Image Design 0.1', 'Ming Image Design Layer 0.1', 'MiniMax H3', 'MiniMax H3 Image', 'MiniMax Music 3', 'Mochi', 'MOSS Image', 'Muse Image', 'NoobAI', 'Other', 'PixArt a', 'PixArt E', 'Pony', 'Pony V7', 'Qwen', 'Qwen 2', 'Qwen 2.1', 'Qwen 3', 'Reve', 'SD 1.4', 'SD 1.5', 'SD 1.5 Hyper', 'SD 1.5 LCM', 'SD 2.0', 'SD 2.1', 'SDXL 1.0', 'SDXL Hyper', 'SDXL Lightning', 'Sonilo', 'Upscaler', 'Wan Image 2.7', 'Wan Video 1.3B t2v', 'Wan Video 14B i2v 480p', 'Wan Video 14B i2v 720p', 'Wan Video 14B t2v', 'Wan Video 2.2 I2V-A14B', 'Wan Video 2.2 T2V-A14B', 'Wan Video 2.2 TI2V-5B', 'Wan Video 2.5 I2V', 'Wan Video 2.5 T2V', 'Wan Video 2.7', 'Wan Video 3.0', 'YuE2', 'ZImageBase', 'ZImageTurbo'];
 
             const [results, setResults] = useState([]);
             const [loading, setLoading] = useState(false);
@@ -263,7 +267,9 @@
                             setAvailableBaseModels([...data.ActiveBaseModel].sort());
                         }
                     } catch (err) {
-                        // Offline or API down: fall back to the hardcoded seed lists.
+                        // Offline, or opened via file:// (browsers block fetch there): keep the
+                        // hardcoded seed lists. Serve over HTTP to get live values.
+                        console.warn('enums.json failed to load; using built-in filter lists', err);
                     }
                 })();
                 return () => { cancelled = true; };
@@ -317,8 +323,9 @@
 
                     // Flatten and enrich data
                     const flattened = [];
-                    const typeSet = new Set(availableTypes);
-                    const baseModelSet = new Set(availableBaseModels);
+                    // Values seen in this result set; merged into the current dropdown options below.
+                    const typeSet = new Set();
+                    const baseModelSet = new Set();
                     const seenModelIds = new Set(); // Track seen models to avoid duplicates
 
                     allItems.forEach(model => {
@@ -383,11 +390,12 @@
                         }
                     });
 
-                    // Update available options (merge with defaults to keep accumulating)
-                    const newTypes = Array.from(typeSet);
-                    const newBaseModels = Array.from(baseModelSet).sort();
-                    setAvailableTypes(newTypes);
-                    setAvailableBaseModels(newBaseModels);
+                    // Merge into the *current* options via functional updates. Reading
+                    // availableTypes/availableBaseModels here would use this callback's stale
+                    // closure (they aren't deps), discarding the enums.json list and earlier
+                    // searches' additions.
+                    setAvailableTypes(prev => Array.from(new Set([...prev, ...typeSet])));
+                    setAvailableBaseModels(prev => Array.from(new Set([...prev, ...baseModelSet])).sort());
 
                     setResults(sortResults(flattened, sortBy));
                 } catch (err) {
