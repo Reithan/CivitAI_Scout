@@ -5,9 +5,11 @@ name: Deploy Pages & refresh enums
 # then deploys the site to GitHub Pages.
 #
 # Triggers:
-#   - push to main / manual dispatch: refresh enums and deploy (this IS the "on deploy").
-#   - Monday 00:00 UTC: refresh only if no deploy happened in the prior 7 days, and
-#     only redeploy when the enum values actually changed.
+#   - push to main / manual dispatch: refresh enums and always deploy.
+#   - Monday 00:00 UTC: refresh, and redeploy only if the *deployed* enums.json is
+#     stale versus CivitAI.
+# Either way, if the committed enums.json is stale, open (or update) a PR with the
+# fresh copy, since main is protected against direct pushes.
 
 on:
   push:
@@ -17,7 +19,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # commit the refreshed enums.json back to the repo
+  contents: write   # push the refreshed enums.json to its PR branch
+  pull-requests: write  # open the enums refresh PR
   pages: write      # publish to GitHub Pages
   id-token: write   # OIDC token for actions/deploy-pages
 
@@ -35,55 +38,76 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # On the weekly cron only: skip entirely if a deploy (any commit to main)
-      # landed within the last 7 days — the weekly run is a fallback for quiet weeks.
-      - name: Weekly guard
-        id: guard
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            age=$(( $(date -u +%s) - $(git log -1 --format=%ct HEAD) ))
-            if [ "$age" -lt 604800 ]; then
-              echo "Last commit was ${age}s ago (<7d); skipping weekly refresh."
-              echo "run=false" >> "$GITHUB_OUTPUT"
-            else
-              echo "run=true" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+      # Base URL of the live site, used to fetch the currently deployed enums.json.
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
 
       - name: Refresh enums.json from CivitAI
         id: refresh
-        if: steps.guard.outputs.run == 'true'
         run: |
           curl -fsS --retry 3 https://civitai.com/api/v1/enums -o enums.json.new
           # Sanity-check the payload before replacing the committed file.
           jq -e '(.ModelType | length > 0) and (.ActiveBaseModel | length > 0)' enums.json.new > /dev/null
           mv enums.json.new enums.json
+          # Committed copy stale? -> PR. Compared as files: the PR carries the raw payload.
           if git diff --quiet -- enums.json; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "committed_stale=false" >> "$GITHUB_OUTPUT"
           else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "committed_stale=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Deployed copy stale? -> redeploy on the cron. Compared as normalized JSON;
+          # a failed fetch (first deploy, outage) counts as stale.
+          jq -S . enums.json > /tmp/enums.fresh
+          if curl -fsS --retry 3 "${{ steps.pages.outputs.base_url }}/enums.json" -o /tmp/enums.deployed.raw \
+             && jq -S . /tmp/enums.deployed.raw > /tmp/enums.deployed \
+             && cmp -s /tmp/enums.fresh /tmp/enums.deployed; then
+            echo "deployed_stale=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deployed_stale=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Commit refreshed enums.json
-        if: steps.refresh.outputs.changed == 'true'
+      # main is protected against direct pushes, so the refreshed file goes up as a PR
+      # (one rolling branch). Without this the committed copy never updates, and anyone
+      # running the site from a checkout sees stale dropdowns.
+      - name: Open PR with refreshed enums.json
+        if: steps.refresh.outputs.committed_stale == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          branch=chore-refresh-enums
+          open_pr=$(gh pr list --head "$branch" --state open --json number --jq '.[].number' || true)
+          # Skip if an open PR's branch already carries this exact payload.
+          if [ -n "$open_pr" ] \
+             && git fetch -q --depth=1 origin "$branch" 2>/dev/null \
+             && git diff --quiet FETCH_HEAD -- enums.json; then
+            echo "PR #$open_pr already up to date"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
           git add enums.json
-          git commit -m "chore: refresh enums.json from CivitAI /enums"
-          # Don't fail the deploy if the branch is protected against direct pushes;
-          # the fresh enums.json is still deployed from the working tree below.
-          git push || echo "::warning::push blocked (branch protection?); deploying fresh copy without committing"
+          git commit -m "refresh enums.json from CivitAI /enums"
+          # Failures here must not block the deploy: the fresh enums.json is still
+          # deployed from the working tree below.
+          if git push --force origin "$branch"; then
+            if [ -z "$open_pr" ]; then
+              gh pr create --base main --head "$branch" \
+                --title "Refresh enums.json from CivitAI /enums" \
+                --body "Automated refresh of the filter-dropdown values from https://civitai.com/api/v1/enums." \
+                || echo "::warning::could not open PR (enable 'Allow GitHub Actions to create and approve pull requests'); branch $branch was pushed"
+            fi
+          else
+            echo "::warning::could not push $branch; deploying fresh copy without committing"
+          fi
 
-      # Deploy on push/dispatch always; on the weekly cron only when values changed.
+      # Deploy on push/dispatch always; on the weekly cron only when the live copy is stale.
       - name: Decide whether to deploy
         id: decide
-        if: steps.guard.outputs.run == 'true'
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "deploy=${{ steps.refresh.outputs.changed }}" >> "$GITHUB_OUTPUT"
+            echo "deploy=${{ steps.refresh.outputs.deployed_stale }}" >> "$GITHUB_OUTPUT"
           else
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           fi
@@ -93,10 +117,6 @@ jobs:
         run: |
           rsync -a --exclude='.git' --exclude='.github' --exclude='.gitnexus' \
             --exclude='.claude' ./ _site/
-
-      - name: Configure Pages
-        if: steps.decide.outputs.deploy == 'true'
-        uses: actions/configure-pages@v5
 
       - name: Upload artifact
         if: steps.decide.outputs.deploy == 'true'
