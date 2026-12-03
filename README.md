@@ -1,4 +1,4 @@
-[![pages-build-deployment](https://github.com/Reithan/CivitAI_Scout/actions/workflows/pages/pages-build-deployment/badge.svg)](https://github.com/Reithan/CivitAI_Scout/actions/workflows/pages/pages-build-deployment)
+[![Deploy Pages & refresh enums](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml/badge.svg)](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml)
 # CivitAI Scout
 Search and sort Civit.ai models by multiple metrics. **UPDATE 2026-04-16:** Now supports `Civitai.red`.
 
