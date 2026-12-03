@@ -17,7 +17,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # commit the refreshed enums.json back to the repo
+  contents: write   # push the refreshed enums.json to its PR branch
+  pull-requests: write  # open the enums refresh PR
   pages: write      # publish to GitHub Pages
   id-token: write   # OIDC token for actions/deploy-pages
 
@@ -66,16 +67,32 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Commit refreshed enums.json
+      # main is protected against direct pushes, so the refreshed file goes up as a PR
+      # (one rolling branch, force-pushed each time). Without this the committed copy
+      # never updates, and anyone running the site from a checkout sees stale dropdowns.
+      - name: Open PR with refreshed enums.json
         if: steps.refresh.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          branch=chore-refresh-enums
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
           git add enums.json
-          git commit -m "chore: refresh enums.json from CivitAI /enums"
-          # Don't fail the deploy if the branch is protected against direct pushes;
-          # the fresh enums.json is still deployed from the working tree below.
-          git push || echo "::warning::push blocked (branch protection?); deploying fresh copy without committing"
+          git commit -m "refresh enums.json from CivitAI /enums"
+          # Failures here must not block the deploy: the fresh enums.json is still
+          # deployed from the working tree below.
+          if git push --force origin "$branch"; then
+            if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+              gh pr create --base main --head "$branch" \
+                --title "Refresh enums.json from CivitAI /enums" \
+                --body "Automated refresh of the filter-dropdown values from https://civitai.com/api/v1/enums." \
+                || echo "::warning::could not open PR (enable 'Allow GitHub Actions to create and approve pull requests'); branch $branch was pushed"
+            fi
+          else
+            echo "::warning::could not push $branch; deploying fresh copy without committing"
+          fi
 
       # Deploy on push/dispatch always; on the weekly cron only when values changed.
       - name: Decide whether to deploy
