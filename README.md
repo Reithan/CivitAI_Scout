@@ -3,7 +3,10 @@
 # CivitAI Scout
 Search and sort Civit.ai models by multiple metrics.
 
-<img width="2349" height="1551" alt="image" src="https://github.com/user-attachments/assets/cd086cac-c18c-4dd8-afd8-57caf9cac232" />
+<p>
+  <img width="57%" alt="CivitAI Scout on desktop: filters above a date-range section of model cards" src="https://github.com/user-attachments/assets/149043b1-5865-4c37-b0f2-8a8a1d70bb4e" />
+  <img width="41%" alt="CivitAI Scout on mobile: collapsed filters and a two-column grid of model cards" src="https://github.com/user-attachments/assets/cadd6de8-6b57-46e5-bc80-8d6ccb53bd30" />
+</p>
 
 ## What it does
 - Search the latest models by time period, type, and base model
