@@ -101,7 +101,21 @@
         const PLACEHOLDER_DESCRIPTION = 'Consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.';
         const IMAGE_BLUR = 'blur(32px)';
         const TEXT_BLUR = 'blur(5px)';
-        const MATURE_OPT_IN_KEY = 'civitai-scout-mature-opt-in';
+        const AGE_CONFIRMED_KEY = 'civitai-scout-age-confirmed';
+        const RED_ENABLED_KEY = 'civitai-scout-red-enabled';
+        const LOW_RES_WIDTH = 64;
+
+        // CivitAI image URLs carry a transform segment (e.g. /original=true/ or
+        // /width=450/). Blurred mature media is requested at LOW_RES_WIDTH so the
+        // full-resolution file never loads; `still` asks for a frame, not the video.
+        // Returns null when the URL has no transform segment, so callers show a
+        // placeholder instead of falling back to the full-size file.
+        const TRANSFORM_SEGMENT = /\/(original=true|(?:anim|width|transcode)=[^/]*)\//;
+        const lowResUrl = (url, still) => {
+            if (!url || !TRANSFORM_SEGMENT.test(url)) return null;
+            const opts = `${still ? 'anim=false,' : ''}width=${LOW_RES_WIDTH}`;
+            return url.replace(TRANSFORM_SEGMENT, `/${opts}/`);
+        };
 
         const formatNumber = (num) => {
             if (!num) return '0';
@@ -215,9 +229,11 @@
             const [availableTypes, setAvailableTypes] = useState(defaultTypes);
             const [availableBaseModels, setAvailableBaseModels] = useState(defaultBaseModels);
             const [blurNSFW, setBlurNSFW] = useState(true);
-            // Safe search is on until the user confirms they're 18+. The confirmation
-            // persists in localStorage; clearing site data turns safe search back on.
-            const [matureOptIn, setMatureOptIn] = useState(() => localStorage.getItem(MATURE_OPT_IN_KEY) === 'true');
+            // "Enable CivitAI.red" (default off) switches from safe civitai.com results to
+            // civitai.red with mature results. Turning it on the first time asks for an
+            // 18+ confirmation; both the confirmation and the checkbox persist. Blur
+            // always starts on and only applies while .red is enabled.
+            const [redEnabled, setRedEnabled] = useState(() => localStorage.getItem(RED_ENABLED_KEY) === 'true');
             const [ageModalOpen, setAgeModalOpen] = useState(false);
             const [imageIndices, setImageIndices] = useState({});
             const [loadingNSFW, setLoadingNSFW] = useState({});
@@ -307,7 +323,7 @@
                         sort: 'Newest',
                         period: period,
                         limit: 100,
-                        nsfw: matureOptIn
+                        nsfw: redEnabled
                     });
 
                     // Add all selected types to API query
@@ -320,9 +336,11 @@
                         baseModels.forEach(base => params.append('baseModels', base));
                     }
 
-                    // civitai.com and civitai.red serve identical /models results (checked
-                    // 2026-12-03 across periods, types and nsfw values), so query one host.
-                    const res = await fetch(`https://civitai.com/api/v1/models?${params}`);
+                    // Safe search queries civitai.com, .red mode queries civitai.red. (The two
+                    // returned identical /models results for the same params on 2026-12-03;
+                    // the nsfw param is what filters, plus the client-side check below.)
+                    const host = redEnabled ? 'civitai.red' : 'civitai.com';
+                    const res = await fetch(`https://${host}/api/v1/models?${params}`);
                     if (!res.ok) throw new Error(`CivitAI API returned ${res.status}`);
                     const allItems = (await res.json())?.items || [];
 
@@ -373,7 +391,7 @@
                             // show only their non-mature images, as a plain SFW card.
                             // (Stricter R+ rules dropped 30-80% of results; user chose X+.)
                             let images = selectedVersion.images || [];
-                            if (!matureOptIn) {
+                            if (!redEnabled) {
                                 if (model.nsfw || isExplicitLevel(selectedVersion.nsfwLevel)) return;
                                 images = images.filter(img => !isMatureLevel(img.nsfwLevel));
                                 thumbnail = images[0]?.url || null;
@@ -425,19 +443,36 @@
                 } finally {
                     setLoading(false);
                 }
-            }, [period, modelTypes, baseModels, sortBy, matureOptIn]);
+            }, [period, modelTypes, baseModels, sortBy, redEnabled]);
 
-            // Re-run the current search once the user opts in, so mature results appear
-            // without a second click. Before the first search there's nothing to refresh.
+            // Re-run the current search when .red is toggled, so results switch between
+            // safe and mature without a second click. Skipped before the first search.
+            const firstRedRender = React.useRef(true);
             useEffect(() => {
-                if (matureOptIn && searched) fetchCheckpoints();
-            }, [matureOptIn]);
+                localStorage.setItem(RED_ENABLED_KEY, String(redEnabled));
+                if (firstRedRender.current) { firstRedRender.current = false; return; }
+                if (searched) fetchCheckpoints();
+            }, [redEnabled]);
+
+            const enableRed = () => {
+                setBlurNSFW(true);
+                setRedEnabled(true);
+            };
+
+            const toggleRed = (checked) => {
+                if (!checked) return setRedEnabled(false);
+                if (localStorage.getItem(AGE_CONFIRMED_KEY) === 'true') return enableRed();
+                setAgeModalOpen(true);
+            };
 
             const confirmAdult = () => {
-                localStorage.setItem(MATURE_OPT_IN_KEY, 'true');
+                localStorage.setItem(AGE_CONFIRMED_KEY, 'true');
                 setAgeModalOpen(false);
-                setMatureOptIn(true);
+                enableRed();
             };
+
+            // Blur only applies in .red mode; safe-search results carry no mature cards.
+            const blurActive = redEnabled && blurNSFW;
 
             useEffect(() => {
                 if (!ageModalOpen) return;
@@ -446,9 +481,9 @@
                 return () => document.removeEventListener('keydown', onKey);
             }, [ageModalOpen]);
 
-            // Mature models link to civitai.red only once the user has opted in AND
-            // turned blur off; everything else goes to civitai.com.
-            const modelUrl = (model) => (model.nsfw && matureOptIn && !blurNSFW)
+            // In .red mode mature models link to civitai.red (blurred or not); every
+            // other card links to civitai.com.
+            const modelUrl = (model) => (model.nsfw && redEnabled)
                 ? `https://civitai.red/models/${model.id}`
                 : `https://civitai.com/models/${model.id}`;
 
@@ -567,7 +602,7 @@
 
                             {/* Controls — collapse below lg so the sticky header stays compact on mobile */}
                             <div className={`${filtersOpen ? '' : 'hidden'} lg:block ` + (darkMode ? "bg-slate-800 rounded-lg shadow-sm border border-slate-700 p-4 sm:p-6" : "bg-white rounded-lg shadow-sm border border-slate-200 p-4 sm:p-6")}>
-                                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4 mb-4 lg:mb-6">
+                                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-3 sm:gap-4 mb-4 lg:mb-6">
                                     {/* Period Filter */}
                                     <div>
                                         <label className={darkMode ? "block text-sm font-medium text-slate-200 mb-2" : "block text-sm font-medium text-slate-700 mb-2"}>
@@ -634,26 +669,31 @@
                                         </select>
                                     </div>
 
-                                    {/* Safe search gate; after the 18+ opt-in it becomes the NSFW blur toggle */}
+                                    {/* Source toggle: civitai.com safe search (default) or civitai.red (18+) */}
                                     <div className="flex items-end">
-                                        {!matureOptIn ? (
-                                            <button
-                                                onClick={() => setAgeModalOpen(true)}
-                                                className={darkMode ? "w-full h-10 px-3 py-2 text-sm font-medium border border-slate-600 rounded-md bg-slate-700 hover:bg-slate-600 text-slate-200 transition-colors" : "w-full h-10 px-3 py-2 text-sm font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-700 transition-colors"}
-                                            >
-                                                Safe Search Off
-                                            </button>
-                                        ) : (
-                                        <label className={darkMode ? "flex items-center gap-2 cursor-pointer h-10 px-3 py-2 text-sm border border-slate-600 rounded-md bg-slate-700 hover:bg-slate-600 transition-colors" : "flex items-center gap-2 cursor-pointer h-10 px-3 py-2 text-sm border border-slate-300 rounded-md bg-white hover:bg-slate-50 transition-colors"}>
+                                        <label className={darkMode ? "w-full flex items-center gap-2 cursor-pointer min-h-10 px-3 py-2 text-sm border border-slate-600 rounded-md bg-slate-700 hover:bg-slate-600 transition-colors" : "w-full flex items-center gap-2 cursor-pointer min-h-10 px-3 py-2 text-sm border border-slate-300 rounded-md bg-white hover:bg-slate-50 transition-colors"}>
                                             <input
                                                 type="checkbox"
-                                                checked={blurNSFW}
+                                                checked={redEnabled}
+                                                onChange={(e) => toggleRed(e.target.checked)}
+                                                className="w-4 h-4"
+                                            />
+                                            <span className={darkMode ? "font-medium text-slate-200 leading-tight" : "font-medium text-slate-700 leading-tight"}>Enable CivitAI.red</span>
+                                        </label>
+                                    </div>
+
+                                    {/* Blur toggle: only meaningful in .red mode, so disabled and unchecked otherwise */}
+                                    <div className="flex items-end">
+                                        <label className={(darkMode ? "w-full flex items-center gap-2 min-h-10 px-3 py-2 text-sm border border-slate-600 rounded-md bg-slate-700 transition-colors" : "w-full flex items-center gap-2 min-h-10 px-3 py-2 text-sm border border-slate-300 rounded-md bg-white transition-colors") + (redEnabled ? (darkMode ? " cursor-pointer hover:bg-slate-600" : " cursor-pointer hover:bg-slate-50") : " opacity-50 cursor-not-allowed")}>
+                                            <input
+                                                type="checkbox"
+                                                checked={blurActive}
+                                                disabled={!redEnabled}
                                                 onChange={(e) => setBlurNSFW(e.target.checked)}
                                                 className="w-4 h-4"
                                             />
-                                            <span className={darkMode ? "font-medium text-slate-200" : "font-medium text-slate-700"}>Blur NSFW</span>
+                                            <span className={darkMode ? "font-medium text-slate-200 leading-tight" : "font-medium text-slate-700 leading-tight"}>Blur NSFW</span>
                                         </label>
-                                        )}
                                     </div>
 
                                     {/* Search Button */}
@@ -716,7 +756,7 @@
                                                         href={modelUrl(model)}
                                                         target="_blank"
                                                         rel="noopener noreferrer"
-                                                        className={model.nsfw
+                                                        className={(redEnabled && model.nsfw)
                                             ? (darkMode ? "group bg-slate-800 rounded-lg shadow-sm border-2 border-red-600 overflow-hidden hover:shadow-md hover:border-red-400 transition-all duration-200" : "group bg-white rounded-lg shadow-sm border-2 border-red-400 overflow-hidden hover:shadow-md hover:border-red-600 transition-all duration-200")
                                             : (darkMode ? "group bg-slate-800 rounded-lg shadow-sm border border-slate-700 overflow-hidden hover:shadow-md hover:border-blue-600 transition-all duration-200" : "group bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden hover:shadow-md hover:border-blue-300 transition-all duration-200")}
                                                     >
@@ -739,12 +779,31 @@
                                                                 const isNSFW = isMatureLevel(currentImage.nsfwLevel);
                                                                 const isVideo = isVideoUrl(imageUrl);
                                                                 // Apply blur if EITHER: pre-applied state (during transition) OR current image is NSFW
-                                                                const blurred = blurNSFW && (loadingNSFW[model.id] || isNSFW);
+                                                                const blurred = blurActive && (loadingNSFW[model.id] || isNSFW);
                                                                 const mediaStyle = { filter: blurred ? IMAGE_BLUR : 'none' };
+                                                                // Mature media under blur loads as a small still, never the full file.
+                                                                const lowRes = blurActive && isNSFW;
+                                                                const lowResSrc = lowRes ? lowResUrl(imageUrl, isVideo) : null;
+                                                                const mediaClass = "w-full h-full object-cover group-hover:scale-105 transition-transform duration-200";
 
                                                                 return (
                                                                     <>
-                                                                        {isVideo ? (
+                                                                        {lowRes ? (
+                                                                            lowResSrc ? (
+                                                                                <img
+                                                                                    key={`${model.id}-${currentIdx}-lowres`}
+                                                                                    src={lowResSrc}
+                                                                                    alt="Blurred preview"
+                                                                                    className={mediaClass}
+                                                                                    onLoad={() => handleImageLoaded(model.id, isNSFW)}
+                                                                                    style={mediaStyle}
+                                                                                />
+                                                                            ) : (
+                                                                                <div className="w-full h-full flex items-center justify-center text-slate-400">
+                                                                                    <div className="text-center text-sm">Hidden preview</div>
+                                                                                </div>
+                                                                            )
+                                                                        ) : isVideo ? (
                                                                             // Blurred videos stay paused on their first frame: motion
                                                                             // through a blur still hints at content. The key includes
                                                                             // `blurred` so toggling remounts with/without autoplay.
@@ -763,7 +822,7 @@
                                                                         ) : (
                                                                             <img
                                                                                 src={imageUrl}
-                                                                                alt={model.nsfw && blurNSFW ? 'Blurred preview' : `${model.name} - Image ${currentIdx + 1}`}
+                                                                                alt={model.nsfw && blurActive ? 'Blurred preview' : `${model.name} - Image ${currentIdx + 1}`}
                                                                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                                                                                 onLoad={() => handleImageLoaded(model.id, isNSFW)}
                                                                                 style={mediaStyle}
@@ -807,7 +866,7 @@
                                                         <div className="p-3 sm:p-4">
                                                             {/* Blurred mature cards show placeholder text, never the real name/description */}
                                                             {(() => {
-                                                                const hideText = model.nsfw && blurNSFW;
+                                                                const hideText = model.nsfw && blurActive;
                                                                 const textStyle = hideText ? { filter: TEXT_BLUR } : undefined;
                                                                 return (
                                                                     <>
@@ -878,7 +937,7 @@
                         </div>
                     </div>
 
-                    {/* 18+ confirmation for turning safe search off */}
+                    {/* 18+ confirmation, shown the first time "Enable CivitAI.red" is checked */}
                     {ageModalOpen && (
                         <div
                             className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4"
@@ -891,12 +950,12 @@
                                 onClick={(e) => e.stopPropagation()}
                                 className={darkMode ? "w-full max-w-sm rounded-lg border border-slate-700 bg-slate-800 p-5 shadow-xl" : "w-full max-w-sm rounded-lg border border-slate-200 bg-white p-5 shadow-xl"}
                             >
-                                <h2 id="age-modal-title" className={darkMode ? "text-lg font-semibold text-white mb-2" : "text-lg font-semibold text-slate-900 mb-2"}>Turn off safe search?</h2>
+                                <h2 id="age-modal-title" className={darkMode ? "text-lg font-semibold text-white mb-2" : "text-lg font-semibold text-slate-900 mb-2"}>Enable CivitAI.red?</h2>
                                 <p className={darkMode ? "text-sm text-slate-300 mb-2" : "text-sm text-slate-600 mb-2"}>
-                                    Results will include models CivitAI rates as mature. You must be 18 or older to continue.
+                                    Results will come from civitai.red and include models CivitAI rates as mature. You must be 18 or older to continue.
                                 </p>
                                 <p className={darkMode ? "text-sm text-slate-300 mb-5" : "text-sm text-slate-600 mb-5"}>
-                                    Mature previews stay blurred until you turn off "Blur NSFW". This choice is saved in this browser.
+                                    Mature previews stay blurred until you turn off "Blur NSFW". Your answer is saved in this browser.
                                 </p>
                                 <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
                                     <button
