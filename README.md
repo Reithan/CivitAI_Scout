@@ -1,4 +1,5 @@
 [![Deploy Pages & refresh enums](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml/badge.svg)](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/reithan)
 # CivitAI Scout
 Search and sort Civit.ai models by multiple metrics. **UPDATE 2026-04-16:** Now supports `Civitai.red`.
 
