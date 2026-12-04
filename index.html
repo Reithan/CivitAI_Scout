@@ -88,6 +88,21 @@
         };
 
 
+        // CivitAI nsfwLevel is a bitmask: 1 PG, 2 PG-13, 4 R, 8 X, 16 XXX (32 blocked).
+        // Images carry one bit; models/versions OR together everything they contain.
+        // Any value above 3 has an R-or-worse bit set.
+        const isMatureLevel = (level) => (level || 0) > 3;
+        // Any value above 7 has an X-or-worse bit set.
+        const isExplicitLevel = (level) => (level || 0) > 7;
+
+        // Stand-in text for blurred mature cards, so the real name/description never
+        // reaches the DOM (CSS blur alone leaves it readable in source and to crawlers).
+        const PLACEHOLDER_TITLE = 'Lorem ipsum dolor sit amet';
+        const PLACEHOLDER_DESCRIPTION = 'Consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.';
+        const IMAGE_BLUR = 'blur(32px)';
+        const TEXT_BLUR = 'blur(5px)';
+        const MATURE_OPT_IN_KEY = 'civitai-scout-mature-opt-in';
+
         const formatNumber = (num) => {
             if (!num) return '0';
             if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
@@ -200,6 +215,10 @@
             const [availableTypes, setAvailableTypes] = useState(defaultTypes);
             const [availableBaseModels, setAvailableBaseModels] = useState(defaultBaseModels);
             const [blurNSFW, setBlurNSFW] = useState(true);
+            // Safe search is on until the user confirms they're 18+. The confirmation
+            // persists in localStorage; clearing site data turns safe search back on.
+            const [matureOptIn, setMatureOptIn] = useState(() => localStorage.getItem(MATURE_OPT_IN_KEY) === 'true');
+            const [ageModalOpen, setAgeModalOpen] = useState(false);
             const [imageIndices, setImageIndices] = useState({});
             const [loadingNSFW, setLoadingNSFW] = useState({});
             const [darkMode, setDarkMode] = useState(() => {
@@ -288,7 +307,7 @@
                         sort: 'Newest',
                         period: period,
                         limit: 100,
-                        nsfw: true
+                        nsfw: matureOptIn
                     });
 
                     // Add all selected types to API query
@@ -301,25 +320,16 @@
                         baseModels.forEach(base => params.append('baseModels', base));
                     }
 
-                    // Fetch from both APIs in parallel; civitai.red has complete data (including
-                    // NSFW images), civitai.com fills gaps. TODO: switch to civitai.red only once
-                    // it reaches full parity with civitai.com.
-                    const [comResult, redResult] = await Promise.allSettled([
-                        fetch(`https://civitai.com/api/v1/models?${params}`).then(r => r.ok ? r.json() : null),
-                        fetch(`https://civitai.red/api/v1/models?${params}`).then(r => r.ok ? r.json() : null),
-                    ]);
+                    // civitai.com and civitai.red serve identical /models results (checked
+                    // 2026-12-03 across periods, types and nsfw values), so query one host.
+                    const res = await fetch(`https://civitai.com/api/v1/models?${params}`);
+                    if (!res.ok) throw new Error(`CivitAI API returned ${res.status}`);
+                    const allItems = (await res.json())?.items || [];
 
-                    const comItems = comResult.status === 'fulfilled' && comResult.value?.items ? comResult.value.items : [];
-                    const redItems = redResult.status === 'fulfilled' && redResult.value?.items ? redResult.value.items : [];
-
-                    if (comItems.length === 0 && redItems.length === 0) {
+                    if (allItems.length === 0) {
                         setResults([]);
                         return;
                     }
-
-                    // .red items take priority (more complete); .com fills in any gaps
-                    const redIds = new Set(redItems.map(m => m.id));
-                    const allItems = [...redItems, ...comItems.filter(m => !redIds.has(m.id))];
 
                     // Flatten and enrich data
                     const flattened = [];
@@ -352,9 +362,23 @@
                                 thumbnail = selectedVersion.images[0].url;
                             }
 
-                            const hasNsfwImage = selectedVersion.images?.some(img => img.nsfwLevel > 3) || false;
-                            const hasNsfwLevel = model.nsfwLevel > 3 || (selectedVersion.nsfwLevel || 0) > 3;
-                            const nsfw = hasNsfwLevel || hasNsfwImage;
+                            const hasNsfwImage = selectedVersion.images?.some(img => isMatureLevel(img.nsfwLevel)) || false;
+                            const hasNsfwLevel = isMatureLevel(model.nsfwLevel) || isMatureLevel(selectedVersion.nsfwLevel);
+                            let nsfw = model.nsfw || hasNsfwLevel || hasNsfwImage;
+
+                            // Safe search: nsfw=false already limits returned images to PG, but
+                            // a few NSFW-flagged models still come back, and nsfwLevel masks
+                            // cover images the API withheld. Drop the model if it's flagged or
+                            // its shown version has any X/XXX image; keep R-level versions but
+                            // show only their non-mature images, as a plain SFW card.
+                            // (Stricter R+ rules dropped 30-80% of results; user chose X+.)
+                            let images = selectedVersion.images || [];
+                            if (!matureOptIn) {
+                                if (model.nsfw || isExplicitLevel(selectedVersion.nsfwLevel)) return;
+                                images = images.filter(img => !isMatureLevel(img.nsfwLevel));
+                                thumbnail = images[0]?.url || null;
+                                nsfw = false;
+                            }
 
                             if (selectedVersion.baseModel) baseModelSet.add(selectedVersion.baseModel);
 
@@ -377,12 +401,9 @@
                                 type: model.type,
                                 createdAt: selectedVersion.publishedAt || model.createdAt,
                                 baseModel: selectedVersion.baseModel || 'Unknown',
-                                url: nsfw
-                                    ? `https://civitai.red/models/${model.id}`
-                                    : `https://civitai.com/models/${model.id}`,
                                 thumbnail: thumbnail,
                                 nsfw: nsfw,
-                                images: selectedVersion.images || []
+                                images: images
                             });
 
                             // Mark this model as seen
@@ -404,7 +425,32 @@
                 } finally {
                     setLoading(false);
                 }
-            }, [period, modelTypes, baseModels, sortBy]);
+            }, [period, modelTypes, baseModels, sortBy, matureOptIn]);
+
+            // Re-run the current search once the user opts in, so mature results appear
+            // without a second click. Before the first search there's nothing to refresh.
+            useEffect(() => {
+                if (matureOptIn && searched) fetchCheckpoints();
+            }, [matureOptIn]);
+
+            const confirmAdult = () => {
+                localStorage.setItem(MATURE_OPT_IN_KEY, 'true');
+                setAgeModalOpen(false);
+                setMatureOptIn(true);
+            };
+
+            useEffect(() => {
+                if (!ageModalOpen) return;
+                const onKey = (e) => { if (e.key === 'Escape') setAgeModalOpen(false); };
+                document.addEventListener('keydown', onKey);
+                return () => document.removeEventListener('keydown', onKey);
+            }, [ageModalOpen]);
+
+            // Mature models link to civitai.red only once the user has opted in AND
+            // turned blur off; everything else goes to civitai.com.
+            const modelUrl = (model) => (model.nsfw && matureOptIn && !blurNSFW)
+                ? `https://civitai.red/models/${model.id}`
+                : `https://civitai.com/models/${model.id}`;
 
             // Gallery state helpers
             const getCurrentIndex = (modelId) => imageIndices[modelId] || 0;
@@ -588,8 +634,16 @@
                                         </select>
                                     </div>
 
-                                    {/* NSFW Blur Toggle */}
+                                    {/* Safe search gate; after the 18+ opt-in it becomes the NSFW blur toggle */}
                                     <div className="flex items-end">
+                                        {!matureOptIn ? (
+                                            <button
+                                                onClick={() => setAgeModalOpen(true)}
+                                                className={darkMode ? "w-full h-10 px-3 py-2 text-sm font-medium border border-slate-600 rounded-md bg-slate-700 hover:bg-slate-600 text-slate-200 transition-colors" : "w-full h-10 px-3 py-2 text-sm font-medium border border-slate-300 rounded-md bg-white hover:bg-slate-50 text-slate-700 transition-colors"}
+                                            >
+                                                Safe Search Off
+                                            </button>
+                                        ) : (
                                         <label className={darkMode ? "flex items-center gap-2 cursor-pointer h-10 px-3 py-2 text-sm border border-slate-600 rounded-md bg-slate-700 hover:bg-slate-600 transition-colors" : "flex items-center gap-2 cursor-pointer h-10 px-3 py-2 text-sm border border-slate-300 rounded-md bg-white hover:bg-slate-50 transition-colors"}>
                                             <input
                                                 type="checkbox"
@@ -599,6 +653,7 @@
                                             />
                                             <span className={darkMode ? "font-medium text-slate-200" : "font-medium text-slate-700"}>Blur NSFW</span>
                                         </label>
+                                        )}
                                     </div>
 
                                     {/* Search Button */}
@@ -658,7 +713,7 @@
                                                 {results.map((model) => (
                                                     <a
                                                         key={`${model.id}-${model.versionId}`}
-                                                        href={model.url}
+                                                        href={modelUrl(model)}
                                                         target="_blank"
                                                         rel="noopener noreferrer"
                                                         className={model.nsfw
@@ -681,35 +736,37 @@
                                                                 }
 
                                                                 const imageUrl = currentImage.url;
-                                                                const isNSFW = currentImage.nsfwLevel >= 4;
+                                                                const isNSFW = isMatureLevel(currentImage.nsfwLevel);
                                                                 const isVideo = isVideoUrl(imageUrl);
                                                                 // Apply blur if EITHER: pre-applied state (during transition) OR current image is NSFW
-                                                                const appliedNSFW = loadingNSFW[model.id] || isNSFW;
+                                                                const blurred = blurNSFW && (loadingNSFW[model.id] || isNSFW);
+                                                                const mediaStyle = { filter: blurred ? IMAGE_BLUR : 'none' };
 
                                                                 return (
                                                                     <>
                                                                         {isVideo ? (
+                                                                            // Blurred videos stay paused on their first frame: motion
+                                                                            // through a blur still hints at content. The key includes
+                                                                            // `blurred` so toggling remounts with/without autoplay.
                                                                             <video
-                                                                                key={`${model.id}-${currentIdx}`}
+                                                                                key={`${model.id}-${currentIdx}-${blurred}`}
                                                                                 src={imageUrl}
                                                                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                                                                                autoPlay
+                                                                                autoPlay={!blurred}
+                                                                                preload={blurred ? 'metadata' : 'auto'}
                                                                                 muted
                                                                                 loop
-                                                                                onCanPlay={() => handleImageLoaded(model.id, isNSFW)}
-                                                                                style={{
-                                                                                    filter: blurNSFW && appliedNSFW ? 'blur(20px)' : 'none'
-                                                                                }}
+                                                                                playsInline
+                                                                                onLoadedMetadata={() => handleImageLoaded(model.id, isNSFW)}
+                                                                                style={mediaStyle}
                                                                             />
                                                                         ) : (
                                                                             <img
                                                                                 src={imageUrl}
-                                                                                alt={`${model.name} - Image ${currentIdx + 1}`}
+                                                                                alt={model.nsfw && blurNSFW ? 'Blurred preview' : `${model.name} - Image ${currentIdx + 1}`}
                                                                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                                                                                 onLoad={() => handleImageLoaded(model.id, isNSFW)}
-                                                                                style={{
-                                                                                    filter: blurNSFW && appliedNSFW ? 'blur(20px)' : 'none'
-                                                                                }}
+                                                                                style={mediaStyle}
                                                                             />
                                                                         )}
 
@@ -723,7 +780,7 @@
                                                                                 setImageIndex(
                                                                                     model.id,
                                                                                     nextIdx,
-                                                                                    nextImage?.nsfwLevel >= 5,
+                                                                                    isMatureLevel(nextImage?.nsfwLevel),
                                                                                     isNSFW
                                                                                 );
                                                                             }}
@@ -733,7 +790,7 @@
                                                                                 setImageIndex(
                                                                                     model.id,
                                                                                     nextIdx,
-                                                                                    nextImage?.nsfwLevel >= 5,
+                                                                                    isMatureLevel(nextImage?.nsfwLevel),
                                                                                     isNSFW
                                                                                 );
                                                                             }}
@@ -748,15 +805,32 @@
 
                                                         {/* Content */}
                                                         <div className="p-3 sm:p-4">
-                                                            <h3 className={darkMode ? "font-semibold text-white text-sm line-clamp-2 mb-1 group-hover:text-blue-400" : "font-semibold text-slate-900 text-sm line-clamp-2 mb-1 group-hover:text-blue-600"}>
-                                                                {model.name}
-                                                            </h3>
+                                                            {/* Blurred mature cards show placeholder text, never the real name/description */}
+                                                            {(() => {
+                                                                const hideText = model.nsfw && blurNSFW;
+                                                                const textStyle = hideText ? { filter: TEXT_BLUR } : undefined;
+                                                                return (
+                                                                    <>
+                                                                        <h3
+                                                                            className={(darkMode ? "font-semibold text-white text-sm line-clamp-2 mb-1 group-hover:text-blue-400" : "font-semibold text-slate-900 text-sm line-clamp-2 mb-1 group-hover:text-blue-600") + (hideText ? " select-none" : "")}
+                                                                            style={textStyle}
+                                                                            aria-label={hideText ? 'Hidden mature model' : undefined}
+                                                                        >
+                                                                            {hideText ? PLACEHOLDER_TITLE : model.name}
+                                                                        </h3>
 
-                                                            <p className={darkMode ? "text-xs text-slate-400 mb-3" : "text-xs text-slate-500 mb-3"}>{model.creator}</p>
+                                                                        <p className={darkMode ? "text-xs text-slate-400 mb-3" : "text-xs text-slate-500 mb-3"}>{model.creator}</p>
 
-                                                            <p className={darkMode ? "text-xs text-slate-300 line-clamp-2 mb-3" : "text-xs text-slate-600 line-clamp-2 mb-3"}>
-                                                                {stripHtml(model.description)}
-                                                            </p>
+                                                                        <p
+                                                                            className={(darkMode ? "text-xs text-slate-300 line-clamp-2 mb-3" : "text-xs text-slate-600 line-clamp-2 mb-3") + (hideText ? " select-none" : "")}
+                                                                            style={textStyle}
+                                                                            aria-hidden={hideText || undefined}
+                                                                        >
+                                                                            {hideText ? PLACEHOLDER_DESCRIPTION : stripHtml(model.description)}
+                                                                        </p>
+                                                                    </>
+                                                                );
+                                                            })()}
 
                                                             {/* Base Model Badge */}
                                                             <div className="mb-3">
@@ -803,6 +877,45 @@
                             )}
                         </div>
                     </div>
+
+                    {/* 18+ confirmation for turning safe search off */}
+                    {ageModalOpen && (
+                        <div
+                            className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4"
+                            onClick={() => setAgeModalOpen(false)}
+                        >
+                            <div
+                                role="dialog"
+                                aria-modal="true"
+                                aria-labelledby="age-modal-title"
+                                onClick={(e) => e.stopPropagation()}
+                                className={darkMode ? "w-full max-w-sm rounded-lg border border-slate-700 bg-slate-800 p-5 shadow-xl" : "w-full max-w-sm rounded-lg border border-slate-200 bg-white p-5 shadow-xl"}
+                            >
+                                <h2 id="age-modal-title" className={darkMode ? "text-lg font-semibold text-white mb-2" : "text-lg font-semibold text-slate-900 mb-2"}>Turn off safe search?</h2>
+                                <p className={darkMode ? "text-sm text-slate-300 mb-2" : "text-sm text-slate-600 mb-2"}>
+                                    Results will include models CivitAI rates as mature. You must be 18 or older to continue.
+                                </p>
+                                <p className={darkMode ? "text-sm text-slate-300 mb-5" : "text-sm text-slate-600 mb-5"}>
+                                    Mature previews stay blurred until you turn off "Blur NSFW". This choice is saved in this browser.
+                                </p>
+                                <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+                                    <button
+                                        onClick={() => setAgeModalOpen(false)}
+                                        className={darkMode ? "px-4 py-2 text-sm font-medium rounded-md border border-slate-600 bg-slate-700 hover:bg-slate-600 text-slate-200" : "px-4 py-2 text-sm font-medium rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-700"}
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        autoFocus
+                                        onClick={confirmAdult}
+                                        className="px-4 py-2 text-sm font-medium rounded-md bg-blue-600 hover:bg-blue-700 text-white"
+                                    >
+                                        I'm 18 or older
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
                 </div>
             );
         }
