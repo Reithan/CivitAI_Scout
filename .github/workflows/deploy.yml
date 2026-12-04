@@ -129,6 +129,16 @@ jobs:
 
       - name: Check the live site
         if: steps.decide.outputs.deploy == 'true'
+        # The edge keeps serving the previous version for a few seconds after upload,
+        # with a 200, so curl --retry alone can't wait it out: poll for the new content.
         run: |
-          curl -fsS --retry 5 --retry-delay 3 "$SITE_URL/" | grep -q '<title>CivitAI Scout</title>'
-          curl -fsS --retry 5 --retry-delay 3 "$SITE_URL/enums.json" | jq -e '.ModelType | length > 0' > /dev/null
+          for i in $(seq 24); do
+            if curl -fsS "$SITE_URL/" | grep -q '<title>CivitAI Scout</title>' \
+               && curl -fsS "$SITE_URL/enums.json" | jq -e '.ModelType | length > 0' > /dev/null; then
+              echo "live site OK after $i attempt(s)"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$SITE_URL did not serve the app within 2 minutes"
+          exit 1
