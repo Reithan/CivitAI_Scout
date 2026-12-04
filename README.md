@@ -1,7 +1,9 @@
-[![Deploy Pages & refresh enums](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml/badge.svg)](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml)
+[![Deploy site & refresh enums](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml/badge.svg)](https://github.com/Reithan/CivitAI_Scout/actions/workflows/deploy.yml)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/reithan)
 # CivitAI Scout
 Search and sort Civit.ai models by multiple metrics.
+
+**Live:** https://civitai-scout.reithan.workers.dev/
 
 <p>
   <img width="57%" alt="CivitAI Scout on desktop: filters above a date-range section of model cards" src="https://github.com/user-attachments/assets/149043b1-5865-4c37-b0f2-8a8a1d70bb4e" />

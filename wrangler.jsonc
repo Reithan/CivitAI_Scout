@@ -1,0 +1,10 @@
+// Cloudflare Worker that serves CivitAI Scout as static assets (no Worker code).
+// Deployed by .github/workflows/deploy.yml, which builds ./_site first.
+// Live at https://civitai-scout.reithan.workers.dev/
+{
+	"name": "civitai-scout",
+	"compatibility_date": "2026-11-01",
+	"assets": {
+		"directory": "./_site"
+	}
+}
