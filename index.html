@@ -300,13 +300,35 @@
                 setSections(prev => prev.map(s => ({ ...s, items: sortResults(s.items, sortBy) })));
             }, [sortBy]);
 
-            const makeSection = (items, sortMethod, gen, index) => {
+            // Section date range. "Newest" pages are ordered by an internal model timestamp
+            // (the one in nextCursor), not by version publish date: a few models whose
+            // versions are all months old still appear mid-period. So the range follows
+            // the API's order instead of the cards' own dates, which outliers would stretch:
+            // newest = where the previous section ended (or this page's newest card),
+            // oldest = this page's cursor time, or on the last page the oldest card
+            // inside the search period.
+            const cursorTime = (cursor) => {
+                const t = Date.parse(String(cursor || '').split('|')[0].replace(' ', 'T') + 'Z');
+                return isNaN(t) ? null : t;
+            };
+            const PERIOD_DAYS = { Day: 1, Week: 7, Month: 31, Year: 366 };
+            const makeSection = (items, sortMethod, gen, prev, pageCursor, periodName) => {
                 const times = items.map(m => new Date(m.createdAt).getTime()).filter(t => !isNaN(t));
+                const newest = prev ? prev.oldest : (times.length ? Math.max(...times) : null);
+                let oldest = cursorTime(pageCursor);
+                if (oldest == null && times.length) {
+                    const days = PERIOD_DAYS[periodName];
+                    const inPeriod = days ? times.filter(t => t >= Date.now() - days * 864e5) : times;
+                    oldest = Math.min(...(inPeriod.length ? inPeriod : times));
+                }
+                if (newest != null && oldest != null && oldest > newest) oldest = newest;
+                const index = prev ? prev.index + 1 : 0;
                 return {
                     key: `${gen}-${index}`,
+                    index,
                     items: sortResults(items, sortMethod),
-                    newest: times.length ? Math.max(...times) : null,
-                    oldest: times.length ? Math.min(...times) : null,
+                    newest,
+                    oldest,
                 };
             };
 
@@ -481,6 +503,7 @@
                         params: params.toString(),
                         host: redEnabled ? 'civitai.red' : 'civitai.com',
                         red: redEnabled,
+                        period,
                     };
                     queryRef.current = query;
 
@@ -491,7 +514,7 @@
                         const items = flattenPage(page.items, query.red, seenIdsRef.current);
                         cursor = page.nextCursor;
                         if (items.length) {
-                            setSections([makeSection(items, sortBy, gen, 0)]);
+                            setSections([makeSection(items, sortBy, gen, null, cursor, query.period)]);
                             break;
                         }
                         if (!cursor) break;
@@ -521,7 +544,7 @@
                     if (gen !== searchGen.current) return;
                     const items = flattenPage(page.items, query.red, seenIdsRef.current);
                     if (items.length) {
-                        setSections(prev => [...prev, makeSection(items, sortBy, gen, prev.length)]);
+                        setSections(prev => [...prev, makeSection(items, sortBy, gen, prev.at(-1) || null, page.nextCursor, query.period)]);
                     }
                     // A repeated cursor would loop forever; treat it as the end.
                     setNextCursor(page.nextCursor && page.nextCursor !== nextCursor ? page.nextCursor : null);
