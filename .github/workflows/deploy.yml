@@ -1,8 +1,9 @@
-name: Deploy Pages & refresh enums
+name: Deploy site & refresh enums
 
 # Freshens enums.json (the filter-dropdown source) from CivitAI's /api/v1/enums —
 # which is not CORS-enabled for direct browser use, so we fetch it server-side here —
-# then deploys the site to GitHub Pages.
+# then deploys the site to the Cloudflare Worker `civitai-scout` (static assets only,
+# configured in wrangler.jsonc).
 #
 # Triggers:
 #   - push to main / manual dispatch: refresh enums and always deploy.
@@ -10,6 +11,8 @@ name: Deploy Pages & refresh enums
 #     stale versus CivitAI.
 # Either way, if the committed enums.json is stale, open (or update) a PR with the
 # fresh copy, since main is protected against direct pushes.
+#
+# Secrets: CLOUDFLARE_API_TOKEN (Account → Workers Scripts → Edit), CLOUDFLARE_ACCOUNT_ID.
 
 on:
   push:
@@ -21,27 +24,23 @@ on:
 permissions:
   contents: write   # push the refreshed enums.json to its PR branch
   pull-requests: write  # open the enums refresh PR
-  pages: write      # publish to GitHub Pages
-  id-token: write   # OIDC token for actions/deploy-pages
 
-# Never run two Pages deploys at once; let an in-flight one finish.
+# Never run two deploys at once; let an in-flight one finish.
 concurrency:
-  group: pages
+  group: deploy
   cancel-in-progress: false
+
+env:
+  SITE_URL: https://civitai-scout.reithan.workers.dev
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      name: cloudflare
+      url: ${{ env.SITE_URL }}
     steps:
       - uses: actions/checkout@v4
-
-      # Base URL of the live site, used to fetch the currently deployed enums.json.
-      - name: Configure Pages
-        id: pages
-        uses: actions/configure-pages@v5
 
       - name: Refresh enums.json from CivitAI
         id: refresh
@@ -59,7 +58,7 @@ jobs:
           # Deployed copy stale? -> redeploy on the cron. Compared as normalized JSON;
           # a failed fetch (first deploy, outage) counts as stale.
           jq -S . enums.json > /tmp/enums.fresh
-          if curl -fsS --retry 3 "${{ steps.pages.outputs.base_url }}/enums.json" -o /tmp/enums.deployed.raw \
+          if curl -fsS --retry 3 "$SITE_URL/enums.json" -o /tmp/enums.deployed.raw \
              && jq -S . /tmp/enums.deployed.raw > /tmp/enums.deployed \
              && cmp -s /tmp/enums.fresh /tmp/enums.deployed; then
             echo "deployed_stale=false" >> "$GITHUB_OUTPUT"
@@ -112,19 +111,24 @@ jobs:
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Only the files the page loads; everything else (README, docs, config) stays
+      # off the public site.
       - name: Assemble site
         if: steps.decide.outputs.deploy == 'true'
         run: |
-          rsync -a --exclude='.git' --exclude='.github' --exclude='.gitnexus' \
-            --exclude='.claude' ./ _site/
+          mkdir -p _site
+          cp index.html enums.json _site/
 
-      - name: Upload artifact
+      - name: Deploy to Cloudflare Workers
         if: steps.decide.outputs.deploy == 'true'
-        uses: actions/upload-pages-artifact@v3
+        uses: cloudflare/wrangler-action@v4
         with:
-          path: _site
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
 
-      - name: Deploy to GitHub Pages
-        id: deploy
+      - name: Check the live site
         if: steps.decide.outputs.deploy == 'true'
-        uses: actions/deploy-pages@v4
+        run: |
+          curl -fsS --retry 5 --retry-delay 3 "$SITE_URL/" | grep -q '<title>CivitAI Scout</title>'
+          curl -fsS --retry 5 --retry-delay 3 "$SITE_URL/enums.json" | jq -e '.ModelType | length > 0' > /dev/null
