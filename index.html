@@ -5,6 +5,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CivitAI Scout</title>
+    <script>
+        // Paint the saved (default dark) background before Babel compiles the app, so a
+        // dark-mode visit doesn't flash white. Must match the darkMode default below.
+        document.documentElement.style.background =
+            localStorage.getItem('civitai-scout-dark-mode') === 'false' ? '#f8fafc' : '#0f172a';
+    </script>
     <script src="https://cdn.tailwindcss.com/3.4.17"></script>
     <script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
     <script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
@@ -43,6 +49,8 @@
         const CoffeeCup = () => <svg className="inline" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M17 8h1a4 4 0 0 1 0 8h-1" /><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V8z" /><line x1="6" y1="2" x2="6" y2="4" /><line x1="10" y1="2" x2="10" y2="4" /><line x1="14" y1="2" x2="14" y2="4" /></svg>;
 
         const KOFI_URL = 'https://ko-fi.com/reithan';
+        // A small tip link sits in every Nth section divider (4th, 7th, ...), never the first.
+        const KOFI_SECTION_INTERVAL = 3;
 
         // Helper functions
         const isVideoUrl = (url) => {
@@ -221,7 +229,17 @@
             // (packages/civitai-shared/src/basemodel.constants.ts in civitai/civitai).
             const defaultBaseModels = ['ACE Audio', 'Anima', 'AuraFlow', 'Boogu', 'Chroma', 'CogVideoX', 'Ernie', 'Fibo 2.0', 'Flux 3 Video', 'Flux.1 D', 'Flux.1 Kontext', 'Flux.1 Krea', 'Flux.1 S', 'Flux.2 D', 'Flux.2 Klein 4B', 'Flux.2 Klein 4B-base', 'Flux.2 Klein 9B', 'Flux.2 Klein 9B-base', 'Flux.3', 'Flux.3 Klein', 'Flux.3 Klein-base', 'Grok', 'HappyHorse', 'HiDream', 'HiDream-O1', 'Hunyuan 1', 'Hunyuan Video', 'Ideogram 4.0', 'Illustrious', 'Kolors', 'Krea 2', 'Krea 2 Turbo', 'Lens', 'LTXV', 'LTXV 2.3', 'LTXV 2.5', 'LTXV2', 'Lumina', 'MageFlow', 'MAI', 'Ming Image Design 0.1', 'Ming Image Design Layer 0.1', 'MiniMax H3', 'MiniMax H3 Image', 'MiniMax Music 3', 'Mochi', 'MOSS Image', 'Muse Image', 'NoobAI', 'Other', 'PixArt a', 'PixArt E', 'Pony', 'Pony V7', 'Qwen', 'Qwen 2', 'Qwen 2.1', 'Qwen 3', 'Reve', 'SD 1.4', 'SD 1.5', 'SD 1.5 Hyper', 'SD 1.5 LCM', 'SD 2.0', 'SD 2.1', 'SDXL 1.0', 'SDXL Hyper', 'SDXL Lightning', 'Sonilo', 'Upscaler', 'Wan Image 2.7', 'Wan Video 1.3B t2v', 'Wan Video 14B i2v 480p', 'Wan Video 14B i2v 720p', 'Wan Video 14B t2v', 'Wan Video 2.2 I2V-A14B', 'Wan Video 2.2 T2V-A14B', 'Wan Video 2.2 TI2V-5B', 'Wan Video 2.5 I2V', 'Wan Video 2.5 T2V', 'Wan Video 2.7', 'Wan Video 3.0', 'YuE2', 'ZImageBase', 'ZImageTurbo'];
 
-            const [results, setResults] = useState([]);
+            // Infinite scroll: each API page is its own section, sorted on its own, so
+            // loading a page never reshuffles cards above it. Pages are newest-first,
+            // so later sections hold older models.
+            const [sections, setSections] = useState([]);
+            const [nextCursor, setNextCursor] = useState(null);
+            const [loadingMore, setLoadingMore] = useState(false);
+            const [loadMoreError, setLoadMoreError] = useState('');
+            const searchGen = React.useRef(0);          // bumps on every new search; stale pages are dropped
+            const seenIdsRef = React.useRef(new Set()); // model ids already shown in this search
+            const loadingMoreRef = React.useRef(false);
+            const sentinelRef = React.useRef(null);
             const [loading, setLoading] = useState(false);
             const [error, setError] = useState('');
             const [period, setPeriod] = useState('Week');
@@ -243,7 +261,7 @@
             const [loadingNSFW, setLoadingNSFW] = useState({});
             const [darkMode, setDarkMode] = useState(() => {
                 const saved = localStorage.getItem('civitai-scout-dark-mode');
-                return saved ? JSON.parse(saved) : false;
+                return saved ? JSON.parse(saved) : true; // dark by default; a saved choice wins
             });
             // Filters are always visible on desktop (lg+); on smaller screens they
             // collapse into a toggle so the sticky header doesn't eat the viewport.
@@ -279,9 +297,40 @@
             };
         
             useEffect(() => {
-                setResults(sortResults(results, sortBy));
-
+                setSections(prev => prev.map(s => ({ ...s, items: sortResults(s.items, sortBy) })));
             }, [sortBy]);
+
+            // Section date range. "Newest" pages are ordered by an internal model timestamp
+            // (the one in nextCursor), not by version publish date: a few models whose
+            // versions are all months old still appear mid-period. So the range follows
+            // the API's order instead of the cards' own dates, which outliers would stretch:
+            // newest = where the previous section ended (or this page's newest card),
+            // oldest = this page's cursor time, or on the last page the oldest card
+            // inside the search period.
+            const cursorTime = (cursor) => {
+                const t = Date.parse(String(cursor || '').split('|')[0].replace(' ', 'T') + 'Z');
+                return isNaN(t) ? null : t;
+            };
+            const PERIOD_DAYS = { Day: 1, Week: 7, Month: 31, Year: 366 };
+            const makeSection = (items, sortMethod, gen, prev, pageCursor, periodName) => {
+                const times = items.map(m => new Date(m.createdAt).getTime()).filter(t => !isNaN(t));
+                const newest = prev ? prev.oldest : (times.length ? Math.max(...times) : null);
+                let oldest = cursorTime(pageCursor);
+                if (oldest == null && times.length) {
+                    const days = PERIOD_DAYS[periodName];
+                    const inPeriod = days ? times.filter(t => t >= Date.now() - days * 864e5) : times;
+                    oldest = Math.min(...(inPeriod.length ? inPeriod : times));
+                }
+                if (newest != null && oldest != null && oldest > newest) oldest = newest;
+                const index = prev ? prev.index + 1 : 0;
+                return {
+                    key: `${gen}-${index}`,
+                    index,
+                    items: sortResults(items, sortMethod),
+                    newest,
+                    oldest,
+                };
+            };
 
             useEffect(() => {
                 localStorage.setItem('civitai-scout-dark-mode', JSON.stringify(darkMode));
@@ -314,7 +363,122 @@
                 return () => { cancelled = true; };
             }, []);
 
+            // Turns one API page into card items. Skips models already shown in this search
+            // (`seen` spans all pages) and merges new types and base models into the dropdowns.
+            const flattenPage = (allItems, red, seen) => {
+                const flattened = [];
+                const typeSet = new Set();
+                const baseModelSet = new Set();
+
+                allItems.forEach(model => {
+                    // Skip if we've already added this model
+                    if (seen.has(model.id)) {
+                        return;
+                    }
+
+                    typeSet.add(model.type);
+
+                    if (model.modelVersions && model.modelVersions.length > 0) {
+                        // Sort versions by publishedAt date in descending order (most recent first)
+                        const sortedVersions = [...model.modelVersions].sort((a, b) => {
+                            const dateA = new Date(a.publishedAt).getTime();
+                            const dateB = new Date(b.publishedAt).getTime();
+                            return dateB - dateA;  // Descending order (most recent first)
+                        });
+
+                        // Select the most recent version
+                        let thumbnail = null;
+                        let selectedVersion = sortedVersions[0];
+
+                        if (selectedVersion.images && selectedVersion.images.length > 0) {
+                            thumbnail = selectedVersion.images[0].url;
+                        }
+
+                        // Two separate signals: CivitAI's model-page NSFW flag, and whether
+                        // the shown gallery holds any R-or-worse image. Cards treat them
+                        // differently (see cardMode).
+                        let modelNsfw = !!model.nsfw;
+                        let galleryNsfw = selectedVersion.images?.some(img => isMatureLevel(img.nsfwLevel)) || false;
+
+                        // Safe search: nsfw=false already limits returned images to PG, but
+                        // a few NSFW-flagged models still come back, and nsfwLevel masks
+                        // cover images the API withheld. Drop the model if it's flagged or
+                        // its shown version has any X/XXX image; keep R-level versions but
+                        // show only their non-mature images, as a plain SFW card.
+                        // (Stricter R+ rules dropped 30-80% of results; user chose X+.)
+                        let images = selectedVersion.images || [];
+                        if (!red) {
+                            if (model.nsfw || isExplicitLevel(selectedVersion.nsfwLevel)) return;
+                            images = images.filter(img => !isMatureLevel(img.nsfwLevel));
+                            thumbnail = images[0]?.url || null;
+                            modelNsfw = false;
+                            galleryNsfw = false;
+                        }
+
+                        if (selectedVersion.baseModel) baseModelSet.add(selectedVersion.baseModel);
+
+                        flattened.push({
+                            id: model.id,
+                            versionId: selectedVersion.id,
+                            name: model.name,
+                            creator: model.creator?.username || 'Unknown',
+                            description: selectedVersion.description || model.description || '',
+                            stats: model.stats || {},
+                            downloadCount: model.stats?.downloadCount || 0,
+                            versionDownloadCount: selectedVersion.stats?.downloadCount || 0,
+                            commentCount: model.stats?.commentCount || 0,
+                            thumbsUp: model.stats?.thumbsUpCount || 0,
+                            thumbsDown: model.stats?.thumbsDownCount || 0,
+                            modelRating: (model.stats?.thumbsUpCount || 0) - (model.stats?.thumbsDownCount || 0),
+                            versionRating: (selectedVersion.stats?.thumbsUpCount || 0) - (selectedVersion.stats?.thumbsDownCount || 0),
+                            thumbs: (model.stats?.thumbsUpCount || 0) - (model.stats?.thumbsDownCount || 0),
+                            buzz: model.stats?.tippedAmountCount || 0,
+                            type: model.type,
+                            createdAt: selectedVersion.publishedAt || model.createdAt,
+                            baseModel: selectedVersion.baseModel || 'Unknown',
+                            thumbnail: thumbnail,
+                            modelNsfw: modelNsfw,
+                            galleryNsfw: galleryNsfw,
+                            images: images
+                        });
+
+                        // Mark this model as seen
+                        seen.add(model.id);
+                    }
+                });
+
+                // Merge into the *current* options via functional updates. Reading
+                // availableTypes/availableBaseModels here would use a stale closure,
+                // discarding the enums.json list and earlier searches' additions.
+                setAvailableTypes(prev => Array.from(new Set([...prev, ...typeSet])));
+                setAvailableBaseModels(prev => Array.from(new Set([...prev, ...baseModelSet])).sort());
+                return flattened;
+            };
+
+            // One /models request. `query` is frozen when a search starts, so later pages use
+            // the same filters and host even if the controls change while scrolling.
+            const fetchPage = async (query, cursor) => {
+                const params = new URLSearchParams(query.params);
+                if (cursor) params.set('cursor', cursor);
+                const res = await fetch(`https://${query.host}/api/v1/models?${params}`);
+                if (!res.ok) throw new Error(`CivitAI API returned ${res.status}`);
+                const data = await res.json();
+                return { items: data?.items || [], nextCursor: data?.metadata?.nextCursor || null };
+            };
+
+            const queryRef = React.useRef(null);
+            // Pages that filter down to nothing (common in safe mode) are skipped; the first
+            // search reads ahead this many pages before reporting "No models found".
+            const MAX_EMPTY_PAGES = 5;
+
             const fetchCheckpoints = useCallback(async () => {
+                const gen = ++searchGen.current;
+                seenIdsRef.current = new Set();
+                loadingMoreRef.current = false;
+                setLoadingMore(false);
+                setLoadMoreError('');
+                setSections([]);
+                setNextCursor(null);
                 setLoading(true);
                 setError('');
                 setSearched(true);
@@ -329,129 +493,88 @@
                         limit: 100,
                         nsfw: redEnabled
                     });
-
-                    // Add all selected types to API query
-                    if (modelTypes.length > 0) {
-                        modelTypes.forEach(type => params.append('types', type));
-                    }
-
-                    // Add all selected base models to API query
-                    if (baseModels.length > 0) {
-                        baseModels.forEach(base => params.append('baseModels', base));
-                    }
+                    modelTypes.forEach(type => params.append('types', type));
+                    baseModels.forEach(base => params.append('baseModels', base));
 
                     // Safe search queries civitai.com, .red mode queries civitai.red. (The two
                     // returned identical /models results for the same params on 2026-12-03;
-                    // the nsfw param is what filters, plus the client-side check below.)
-                    const host = redEnabled ? 'civitai.red' : 'civitai.com';
-                    const res = await fetch(`https://${host}/api/v1/models?${params}`);
-                    if (!res.ok) throw new Error(`CivitAI API returned ${res.status}`);
-                    const allItems = (await res.json())?.items || [];
+                    // the nsfw param is what filters, plus the client-side check in flattenPage.)
+                    const query = {
+                        params: params.toString(),
+                        host: redEnabled ? 'civitai.red' : 'civitai.com',
+                        red: redEnabled,
+                        period,
+                    };
+                    queryRef.current = query;
 
-                    if (allItems.length === 0) {
-                        setResults([]);
-                        return;
+                    let cursor = null;
+                    for (let tries = 0; tries < MAX_EMPTY_PAGES; tries++) {
+                        const page = await fetchPage(query, cursor);
+                        if (gen !== searchGen.current) return;
+                        const items = flattenPage(page.items, query.red, seenIdsRef.current);
+                        cursor = page.nextCursor;
+                        if (items.length) {
+                            setSections([makeSection(items, sortBy, gen, null, cursor, query.period)]);
+                            break;
+                        }
+                        if (!cursor) break;
                     }
-
-                    // Flatten and enrich data
-                    const flattened = [];
-                    // Values seen in this result set; merged into the current dropdown options below.
-                    const typeSet = new Set();
-                    const baseModelSet = new Set();
-                    const seenModelIds = new Set(); // Track seen models to avoid duplicates
-
-                    allItems.forEach(model => {
-                        // Skip if we've already added this model
-                        if (seenModelIds.has(model.id)) {
-                            return;
-                        }
-
-                        typeSet.add(model.type);
-
-                        if (model.modelVersions && model.modelVersions.length > 0) {
-                            // Sort versions by publishedAt date in descending order (most recent first)
-                            const sortedVersions = [...model.modelVersions].sort((a, b) => {
-                                const dateA = new Date(a.publishedAt).getTime();
-                                const dateB = new Date(b.publishedAt).getTime();
-                                return dateB - dateA;  // Descending order (most recent first)
-                            });
-
-                            // Select the most recent version
-                            let thumbnail = null;
-                            let selectedVersion = sortedVersions[0];
-
-                            if (selectedVersion.images && selectedVersion.images.length > 0) {
-                                thumbnail = selectedVersion.images[0].url;
-                            }
-
-                            // Two separate signals: CivitAI's model-page NSFW flag, and whether
-                            // the shown gallery holds any R-or-worse image. Cards treat them
-                            // differently (see cardMode).
-                            let modelNsfw = !!model.nsfw;
-                            let galleryNsfw = selectedVersion.images?.some(img => isMatureLevel(img.nsfwLevel)) || false;
-
-                            // Safe search: nsfw=false already limits returned images to PG, but
-                            // a few NSFW-flagged models still come back, and nsfwLevel masks
-                            // cover images the API withheld. Drop the model if it's flagged or
-                            // its shown version has any X/XXX image; keep R-level versions but
-                            // show only their non-mature images, as a plain SFW card.
-                            // (Stricter R+ rules dropped 30-80% of results; user chose X+.)
-                            let images = selectedVersion.images || [];
-                            if (!redEnabled) {
-                                if (model.nsfw || isExplicitLevel(selectedVersion.nsfwLevel)) return;
-                                images = images.filter(img => !isMatureLevel(img.nsfwLevel));
-                                thumbnail = images[0]?.url || null;
-                                modelNsfw = false;
-                                galleryNsfw = false;
-                            }
-
-                            if (selectedVersion.baseModel) baseModelSet.add(selectedVersion.baseModel);
-
-                            flattened.push({
-                                id: model.id,
-                                versionId: selectedVersion.id,
-                                name: model.name,
-                                creator: model.creator?.username || 'Unknown',
-                                description: selectedVersion.description || model.description || '',
-                                stats: model.stats || {},
-                                downloadCount: model.stats?.downloadCount || 0,
-                                versionDownloadCount: selectedVersion.stats?.downloadCount || 0,
-                                commentCount: model.stats?.commentCount || 0,
-                                thumbsUp: model.stats?.thumbsUpCount || 0,
-                                thumbsDown: model.stats?.thumbsDownCount || 0,
-                                modelRating: (model.stats?.thumbsUpCount || 0) - (model.stats?.thumbsDownCount || 0),
-                                versionRating: (selectedVersion.stats?.thumbsUpCount || 0) - (selectedVersion.stats?.thumbsDownCount || 0),
-                                thumbs: (model.stats?.thumbsUpCount || 0) - (model.stats?.thumbsDownCount || 0),
-                                buzz: model.stats?.tippedAmountCount || 0,
-                                type: model.type,
-                                createdAt: selectedVersion.publishedAt || model.createdAt,
-                                baseModel: selectedVersion.baseModel || 'Unknown',
-                                thumbnail: thumbnail,
-                                modelNsfw: modelNsfw,
-                                galleryNsfw: galleryNsfw,
-                                images: images
-                            });
-
-                            // Mark this model as seen
-                            seenModelIds.add(model.id);
-                        }
-                    });
-
-                    // Merge into the *current* options via functional updates. Reading
-                    // availableTypes/availableBaseModels here would use this callback's stale
-                    // closure (they aren't deps), discarding the enums.json list and earlier
-                    // searches' additions.
-                    setAvailableTypes(prev => Array.from(new Set([...prev, ...typeSet])));
-                    setAvailableBaseModels(prev => Array.from(new Set([...prev, ...baseModelSet])).sort());
-
-                    setResults(sortResults(flattened, sortBy));
+                    setNextCursor(cursor);
                 } catch (err) {
+                    if (gen !== searchGen.current) return;
                     setError(err.message || 'Failed to fetch models');
-                    setResults([]);
+                    setSections([]);
+                    setNextCursor(null);
                 } finally {
-                    setLoading(false);
+                    if (gen === searchGen.current) setLoading(false);
                 }
             }, [period, modelTypes, baseModels, sortBy, redEnabled]);
+
+            // Appends the next page as a new section. Guarded by a ref so scroll events
+            // firing before React re-renders can't start a second request.
+            const loadMore = useCallback(async () => {
+                const query = queryRef.current;
+                if (!query || !nextCursor || loadingMoreRef.current) return;
+                const gen = searchGen.current;
+                loadingMoreRef.current = true;
+                setLoadingMore(true);
+                setLoadMoreError('');
+                try {
+                    const page = await fetchPage(query, nextCursor);
+                    if (gen !== searchGen.current) return;
+                    const items = flattenPage(page.items, query.red, seenIdsRef.current);
+                    if (items.length) {
+                        setSections(prev => [...prev, makeSection(items, sortBy, gen, prev.at(-1) || null, page.nextCursor, query.period)]);
+                    }
+                    // A repeated cursor would loop forever; treat it as the end.
+                    setNextCursor(page.nextCursor && page.nextCursor !== nextCursor ? page.nextCursor : null);
+                } catch (err) {
+                    if (gen === searchGen.current) setLoadMoreError(err.message || 'Failed to load more models');
+                } finally {
+                    if (gen === searchGen.current) {
+                        loadingMoreRef.current = false;
+                        setLoadingMore(false);
+                    }
+                }
+            }, [nextCursor, sortBy]);
+
+            // Prefetch: load the next page while the sentinel below the last section is
+            // still ~1.5 screens below the viewport. Re-checks after every load, so a
+            // short page (or a tall screen) keeps loading until the sentinel is far enough.
+            useEffect(() => {
+                if (!nextCursor || loading || loadingMore || loadMoreError) return;
+                const check = () => {
+                    const el = sentinelRef.current;
+                    if (el && el.getBoundingClientRect().top < window.innerHeight * 2.5) loadMore();
+                };
+                check();
+                window.addEventListener('scroll', check, { passive: true });
+                window.addEventListener('resize', check);
+                return () => {
+                    window.removeEventListener('scroll', check);
+                    window.removeEventListener('resize', check);
+                };
+            }, [nextCursor, loading, loadingMore, loadMoreError, loadMore, sections]);
 
             // Re-run the current search when .red is toggled, so results switch between
             // safe and mature without a second click. Skipped before the first search.
@@ -581,6 +704,19 @@
                     day: 'numeric'
                 });
             };
+
+            // Section label, newest first: "Dec 3 – Nov 30, 2026", or one date if equal.
+            const formatRange = (newest, oldest) => {
+                if (newest == null) return 'Undated';
+                const day = (t) => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+                const year = (t) => new Date(t).getFullYear();
+                const a = day(newest), b = day(oldest);
+                if (a === b && year(newest) === year(oldest)) return `${a}, ${year(newest)}`;
+                if (year(newest) === year(oldest)) return `${a} – ${b}, ${year(oldest)}`;
+                return `${a}, ${year(newest)} – ${b}, ${year(oldest)}`;
+            };
+
+            const totalResults = sections.reduce((n, s) => n + s.items.length, 0);
 
             const formatNumber = (num) => {
                 if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
@@ -780,17 +916,40 @@
                                             </div>
                                             Loading models...
                                         </div>
-                                    ) : results.length === 0 ? (
+                                    ) : sections.length === 0 ? (
                                         <div className={darkMode ? "p-12 text-center text-slate-300 bg-slate-800 rounded-lg shadow-sm border border-slate-700" : "p-12 text-center text-slate-600 bg-white rounded-lg shadow-sm border border-slate-200"}>
                                             No models found for this time period.
                                         </div>
                                     ) : (
                                         <div>
-                                            <div className={darkMode ? "text-sm text-slate-300 mb-4" : "text-sm text-slate-600 mb-4"}>
-                                                Found {results.length} result{results.length !== 1 ? 's' : ''}
+                                            <div className={darkMode ? "text-sm text-slate-300 mb-2" : "text-sm text-slate-600 mb-2"}>
+                                                Found {totalResults} result{totalResults !== 1 ? 's' : ''}{nextCursor ? ' so far' : ''}
+                                            </div>
+                                            {sections.map((section, sectionIndex) => (
+                                            <section key={section.key} aria-label={`Models published ${formatRange(section.newest, section.oldest)}`}>
+                                            <div className={"flex items-center gap-3 my-4 text-xs sm:text-sm " + (darkMode ? "text-slate-400" : "text-slate-500")}>
+                                                <div className={"flex-1 h-px " + (darkMode ? "bg-slate-700" : "bg-slate-300")} />
+                                                <span className="whitespace-nowrap" data-section-range>
+                                                    {formatRange(section.newest, section.oldest)} · {section.items.length} model{section.items.length !== 1 ? 's' : ''}
+                                                </span>
+                                                {sectionIndex > 0 && sectionIndex % KOFI_SECTION_INTERVAL === 0 && (
+                                                    <a
+                                                        href={KOFI_URL}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        aria-label="Support CivitAI Scout on Ko-fi"
+                                                        title="Enjoying CivitAI Scout? Tip on Ko-fi"
+                                                        data-kofi-divider
+                                                        className={"inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors " + (darkMode ? "hover:bg-slate-700 hover:text-white" : "hover:bg-slate-200 hover:text-slate-900")}
+                                                    >
+                                                        <CoffeeCup />
+                                                        <span className="hidden sm:inline">Tip</span>
+                                                    </a>
+                                                )}
+                                                <div className={"flex-1 h-px " + (darkMode ? "bg-slate-700" : "bg-slate-300")} />
                                             </div>
                                             <div className="grid grid-cols-2 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4">
-                                                {results.map((model) => (
+                                                {section.items.map((model) => (
                                                     <a
                                                         key={`${model.id}-${model.versionId}`}
                                                         // Locked cards drop href entirely, so middle-click
@@ -978,6 +1137,25 @@
                                                         </div>
                                                     </a>
                                                 ))}
+                                            </div>
+                                            </section>
+                                            ))}
+                                            {/* Prefetch trigger: loadMore fires while this is ~1.5 screens below view. */}
+                                            <div ref={sentinelRef} aria-hidden="true" />
+                                            <div className={"py-8 text-center text-sm " + (darkMode ? "text-slate-400" : "text-slate-500")} aria-live="polite">
+                                                {loadMoreError ? (
+                                                    <span>
+                                                        {loadMoreError}.{' '}
+                                                        <button
+                                                            onClick={loadMore}
+                                                            className={"underline " + (darkMode ? "text-slate-200" : "text-slate-700")}
+                                                        >Retry</button>
+                                                    </span>
+                                                ) : nextCursor ? (
+                                                    <span className="inline-flex items-center gap-2"><Loader /> Loading older models...</span>
+                                                ) : (
+                                                    <span>That's everything for this time period.</span>
+                                                )}
                                             </div>
                                         </div>
                                     )}
