@@ -32,3 +32,5 @@ Models with high downloads AND tips rank higher. Good engagement on small sample
 
 ## Usage
 Pick a time period, model types and base models, then click Search. Change the sort method at any time; each date section is sorted on its own, so loading more never reshuffles what you've already seen.
+
+Searches are cached in your browser's local storage, so repeating one, switching CivitAI.red back, or changing only the time period reuses what was already loaded. Repeating a search more than 5 minutes later adds any newer models to the top. Cached searches are fetched again in full after 24 hours, and the least recently used ones are dropped when the cache passes about 3 MB.

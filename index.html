@@ -128,6 +128,131 @@
             return url.replace(TRANSFORM_SEGMENT, `/${opts}/`);
         };
 
+        // Cursors look like "2026-11-28 07:12:05.447|3052054": the model's internal UTC
+        // timestamp, which is what sort=Newest orders by, then its id.
+        const cursorTime = (cursor) => {
+            const t = Date.parse(String(cursor || '').split('|')[0].replace(' ', 'T') + 'Z');
+            return isNaN(t) ? null : t;
+        };
+        // Generous upper bounds, for section date ranges.
+        const PERIOD_DAYS = { Day: 1, Week: 7, Month: 31, Year: 366 };
+
+        // ---- Search cache (localStorage, least recently used entries evicted) ----
+        // One entry per host + filters. The period is not in the key: with sort=Newest,
+        // a shorter period's results are an exact prefix of a longer one's, and a cursor
+        // is a position in that single list, valid under any period (both checked against
+        // the live API on 2026-12-04). So one entry serves, widens and narrows every period.
+        // Entry: { pages: [{ items, ids, next }], period, createdAt, refreshedAt, usedAt }
+        //   items  cards from that page, already filtered and de-duplicated across pages
+        //   ids    every model id the API returned on the page (for the refresh overlap check)
+        //   next   the API's nextCursor after the page; page i was fetched with pages[i-1].next
+        //   period the period the pages were last fetched under (decides what "no next" means)
+        const SEARCH_CACHE_KEY = 'civitai-scout-search-cache-v1';
+        const CACHE_REFRESH_MS = 5 * 60e3;      // re-running a search older than this fetches what's new
+        const CACHE_MAX_AGE_MS = 24 * 3600e3;   // older than this, refetch it all (card stats go stale)
+        const CACHE_MAX_CHARS = 1.5e6;          // ~3 MB as UTF-16, leaving room in the ~5 MB quota
+        const PERIODS = ['Day', 'Week', 'Month', 'Year', 'AllTime'];
+        // Lower bounds of each period, so a page counted as inside a period really is.
+        const PERIOD_MIN_DAYS = { Day: 1, Week: 7, Month: 28, Year: 365 };
+        const periodStart = (period, now) => PERIOD_MIN_DAYS[period] ? now - PERIOD_MIN_DAYS[period] * 864e5 : -Infinity;
+
+        // Host plus the query without period or cursor, sorted so filter order doesn't matter.
+        const searchCacheKey = (host, params) => {
+            const p = new URLSearchParams(params);
+            p.delete('period');
+            p.delete('cursor');
+            p.sort();
+            return `${host}?${p}`;
+        };
+
+        // Every image URL shares this prefix; storing it once per URL would double the cache.
+        const IMAGE_URL_PREFIX = 'https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/';
+        const mapImageUrls = (pages, fn) => pages.map(p => ({
+            ...p,
+            items: p.items.map(m => ({ ...m, images: (m.images || []).map(i => ({ ...i, url: fn(i.url) })) })),
+        }));
+        const packUrl = (u) => u && u.startsWith(IMAGE_URL_PREFIX) ? '~' + u.slice(IMAGE_URL_PREFIX.length) : u;
+        const unpackUrl = (u) => u && u.startsWith('~') ? IMAGE_URL_PREFIX + u.slice(1) : u;
+
+        const readSearchCache = () => {
+            try {
+                const store = JSON.parse(localStorage.getItem(SEARCH_CACHE_KEY) || 'null');
+                return store && typeof store.entries === 'object' ? store : { entries: {} };
+            } catch {
+                return { entries: {} };
+            }
+        };
+
+        // Returns the entry with image URLs restored, or null when missing or too old.
+        const loadSearchCache = (key, now) => {
+            const store = readSearchCache();
+            const entry = store.entries[key];
+            if (!entry || !Array.isArray(entry.pages) || !entry.pages.length) return null;
+            if (!(now - entry.createdAt < CACHE_MAX_AGE_MS)) return null;
+            return { ...entry, pages: mapImageUrls(entry.pages, unpackUrl) };
+        };
+
+        // Stores one entry, evicting least recently used entries until the store fits
+        // CACHE_MAX_CHARS and the browser's quota. An entry too big alone keeps its
+        // newest pages. Storage failures only cost the cache, never the search.
+        const saveSearchCache = (key, entry) => {
+            const store = readSearchCache();
+            let packed = { ...entry, usedAt: Date.now(), pages: mapImageUrls(entry.pages, packUrl) };
+            store.entries[key] = packed;
+            const byAge = () => Object.keys(store.entries)
+                .filter(k => k !== key)
+                .sort((a, b) => (store.entries[a].usedAt || 0) - (store.entries[b].usedAt || 0));
+            for (;;) {
+                const json = JSON.stringify(store);
+                let fits = json.length <= CACHE_MAX_CHARS;
+                if (fits) {
+                    try {
+                        localStorage.setItem(SEARCH_CACHE_KEY, json);
+                        return;
+                    } catch {
+                        fits = false; // quota exceeded: shrink and retry
+                    }
+                }
+                const oldest = byAge()[0];
+                if (oldest) {
+                    delete store.entries[oldest];
+                } else if (packed.pages.length > 1) {
+                    packed = { ...packed, pages: packed.pages.slice(0, -1) };
+                    store.entries[key] = packed;
+                } else {
+                    try { localStorage.removeItem(SEARCH_CACHE_KEY); } catch { /* ignore */ }
+                    return;
+                }
+            }
+        };
+
+        // Which leading cached pages are valid for `period` right now, and the cursor
+        // paging continues from (null = nothing more in the period). { count: 0 } means
+        // nothing is reusable.
+        //   wider than cached:  all pages, except a last page that ended the old period,
+        //                       which is fetched again under the wider one
+        //   same period:        pages up to the first one that starts before the period
+        //                       (time has pushed it out); if any were dropped, the list ends
+        //   narrower:           pages that end inside the period; paging continues from there
+        const usableCachedPages = (entry, period, now) => {
+            const pages = entry.pages;
+            const n = pages.length;
+            const wanted = PERIODS.indexOf(period);
+            const cached = PERIODS.indexOf(entry.period);
+            const start = periodStart(period, now);
+            if (wanted < 0 || cached < 0) return { count: 0, next: null };
+            let k = 0;
+            if (wanted > cached) {
+                k = pages[n - 1].next ? n : n - 1;
+            } else if (wanted === cached) {
+                while (k < n && (k === 0 || cursorTime(pages[k - 1].next) >= start)) k++;
+                if (k < n) return { count: k, next: null };
+            } else {
+                while (k < n && pages[k].next && cursorTime(pages[k].next) >= start) k++;
+            }
+            return { count: k, next: k ? pages[k - 1].next : null };
+        };
+
         const formatNumber = (num) => {
             if (!num) return '0';
             if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
@@ -307,11 +432,6 @@
             // newest = where the previous section ended (or this page's newest card),
             // oldest = this page's cursor time, or on the last page the oldest card
             // inside the search period.
-            const cursorTime = (cursor) => {
-                const t = Date.parse(String(cursor || '').split('|')[0].replace(' ', 'T') + 'Z');
-                return isNaN(t) ? null : t;
-            };
-            const PERIOD_DAYS = { Day: 1, Week: 7, Month: 31, Year: 366 };
             const makeSection = (items, sortMethod, gen, prev, pageCursor, periodName) => {
                 const times = items.map(m => new Date(m.createdAt).getTime()).filter(t => !isNaN(t));
                 const newest = prev ? prev.oldest : (times.length ? Math.max(...times) : null);
@@ -330,6 +450,14 @@
                     newest,
                     oldest,
                 };
+            };
+            // Sections for a run of cached pages; pages that filtered down to nothing get none.
+            const buildSections = (pages, sortMethod, gen, periodName) => {
+                const out = [];
+                for (const p of pages) {
+                    if (p.items.length) out.push(makeSection(p.items, sortMethod, gen, out.at(-1) || null, p.next, periodName));
+                }
+                return out;
             };
 
             useEffect(() => {
@@ -387,12 +515,7 @@
                         });
 
                         // Select the most recent version
-                        let thumbnail = null;
                         let selectedVersion = sortedVersions[0];
-
-                        if (selectedVersion.images && selectedVersion.images.length > 0) {
-                            thumbnail = selectedVersion.images[0].url;
-                        }
 
                         // Two separate signals: CivitAI's model-page NSFW flag, and whether
                         // the shown gallery holds any R-or-worse image. Cards treat them
@@ -410,20 +533,21 @@
                         if (!red) {
                             if (model.nsfw || isExplicitLevel(selectedVersion.nsfwLevel)) return;
                             images = images.filter(img => !isMatureLevel(img.nsfwLevel));
-                            thumbnail = images[0]?.url || null;
                             modelNsfw = false;
                             galleryNsfw = false;
                         }
 
                         if (selectedVersion.baseModel) baseModelSet.add(selectedVersion.baseModel);
 
+                        // Cards keep only what they render, so cached searches stay small:
+                        // plain-text description (cards show its first 120 characters) and
+                        // each image's url and nsfwLevel.
                         flattened.push({
                             id: model.id,
                             versionId: selectedVersion.id,
                             name: model.name,
                             creator: model.creator?.username || 'Unknown',
-                            description: selectedVersion.description || model.description || '',
-                            stats: model.stats || {},
+                            description: (selectedVersion.description || model.description || '').replace(/<[^>]*>/g, '').trim().slice(0, 160),
                             downloadCount: model.stats?.downloadCount || 0,
                             versionDownloadCount: selectedVersion.stats?.downloadCount || 0,
                             commentCount: model.stats?.commentCount || 0,
@@ -436,10 +560,9 @@
                             type: model.type,
                             createdAt: selectedVersion.publishedAt || model.createdAt,
                             baseModel: selectedVersion.baseModel || 'Unknown',
-                            thumbnail: thumbnail,
                             modelNsfw: modelNsfw,
                             galleryNsfw: galleryNsfw,
-                            images: images
+                            images: images.map(img => ({ url: img.url, nsfwLevel: img.nsfwLevel }))
                         });
 
                         // Mark this model as seen
@@ -470,6 +593,78 @@
             // Pages that filter down to nothing (common in safe mode) are skipped; the first
             // search reads ahead this many pages before reporting "No models found".
             const MAX_EMPTY_PAGES = 5;
+            // A refresh reads at most this many pages looking for a model it already has;
+            // with more new models than that, the search starts over.
+            const MAX_REFRESH_PAGES = 3;
+            // The current search: { key, entry, view, persist, gen }. `view` is the pages on
+            // screen (one section per page with cards), a prefix of entry.pages plus pages
+            // loaded since. New pages join the stored entry only when `persist` is set: a
+            // narrower search shows a prefix of a stored wider one, and its pages must not
+            // be appended to (or cut short) the wider list.
+            const cacheRef = React.useRef(null);
+            const addPage = (state, page) => {
+                state.view.push(page);
+                if (state.persist) state.entry.pages.push(page);
+            };
+            const sortRef = React.useRef(sortBy);
+            sortRef.current = sortBy;
+
+            const addFilterOptions = (items) => {
+                setAvailableTypes(prev => Array.from(new Set([...prev, ...items.map(m => m.type).filter(Boolean)])));
+                setAvailableBaseModels(prev => Array.from(new Set([...prev, ...items.map(m => m.baseModel).filter(b => b && b !== 'Unknown')])).sort());
+            };
+
+            // Re-running a cached search after CACHE_REFRESH_MS: there is no "since" filter,
+            // so read from the top of the list until a page holds a model the cache already
+            // has, and put whatever is new into the first section. Runs after the cached
+            // results are on screen; a failure just leaves them there.
+            const refreshHead = async (query, gen) => {
+                const state = cacheRef.current;
+                if (!state || state.gen !== gen) return;
+                const known = new Set(state.entry.pages.flatMap(p => p.ids));
+                const fetched = [];
+                let cursor = null;
+                let reachedCache = false;
+                try {
+                    for (let i = 0; i < MAX_REFRESH_PAGES && !reachedCache; i++) {
+                        const page = await fetchPage(query, cursor);
+                        if (gen !== searchGen.current) return;
+                        fetched.push({ raw: page.items, next: page.nextCursor });
+                        reachedCache = !page.nextCursor || page.items.some(m => known.has(m.id));
+                        cursor = page.nextCursor;
+                    }
+                } catch (err) {
+                    console.warn('cached search refresh failed; showing cached results', err);
+                    return;
+                }
+                const now = Date.now();
+                if (!reachedCache) {
+                    // Too much is new to splice in: replace the results with the pages just read.
+                    const newGen = ++searchGen.current;
+                    loadingMoreRef.current = false;
+                    setLoadingMore(false);
+                    setLoadMoreError('');
+                    const seen = new Set();
+                    const pages = fetched.map(p => ({ items: flattenPage(p.raw, query.red, seen), ids: p.raw.map(m => m.id), next: p.next }));
+                    seenIdsRef.current = seen;
+                    const entry = { pages, period: query.period, createdAt: now, refreshedAt: now };
+                    cacheRef.current = { key: query.key, entry, view: [...pages], persist: true, gen: newGen };
+                    saveSearchCache(query.key, entry);
+                    setSections(buildSections(pages, sortRef.current, newGen, query.period));
+                    setNextCursor(pages.at(-1).next);
+                    return;
+                }
+                const newRaw = fetched.flatMap(p => p.raw).filter(m => !known.has(m.id));
+                const items = flattenPage(newRaw, query.red, seenIdsRef.current);
+                const { entry, view } = state;
+                const first = entry.pages[0]; // also view[0]: a reused search shows at least one cached page
+                const merged = { ...first, items: [...items, ...first.items], ids: [...newRaw.map(m => m.id), ...first.ids] };
+                entry.pages[0] = merged;
+                view[0] = merged;
+                entry.refreshedAt = now;
+                saveSearchCache(query.key, entry);
+                if (items.length) setSections(buildSections(view, sortRef.current, gen, query.period));
+            };
 
             const fetchCheckpoints = useCallback(async () => {
                 const gen = ++searchGen.current;
@@ -499,27 +694,58 @@
                     // Safe search queries civitai.com, .red mode queries civitai.red. (The two
                     // returned identical /models results for the same params on 2026-12-03;
                     // the nsfw param is what filters, plus the client-side check in flattenPage.)
+                    const host = redEnabled ? 'civitai.red' : 'civitai.com';
                     const query = {
                         params: params.toString(),
-                        host: redEnabled ? 'civitai.red' : 'civitai.com',
+                        host,
                         red: redEnabled,
                         period,
+                        key: searchCacheKey(host, params),
                     };
                     queryRef.current = query;
 
+                    // Start from whatever the cache holds for these filters (see usableCachedPages).
+                    const now = Date.now();
+                    const cached = loadSearchCache(query.key, now);
+                    const reuse = cached ? usableCachedPages(cached, period, now) : { count: 0, next: null };
+                    let state;
                     let cursor = null;
+                    if (reuse.count) {
+                        // Widening re-bases the stored list on the wider period (dropping a
+                        // last page that only ended the narrower one). Otherwise the stored
+                        // list stays whole and grows only if every page of it is on screen
+                        // under the same period.
+                        const wider = PERIODS.indexOf(period) > PERIODS.indexOf(cached.period);
+                        const view = cached.pages.slice(0, reuse.count);
+                        const entry = wider ? { ...cached, period, pages: [...view] } : cached;
+                        const persist = wider || (period === cached.period && reuse.count === cached.pages.length);
+                        state = { key: query.key, entry, view, persist, gen };
+                        cursor = reuse.next;
+                        const items = view.flatMap(p => p.items);
+                        items.forEach(m => seenIdsRef.current.add(m.id));
+                        addFilterOptions(items);
+                    } else {
+                        const entry = { pages: [], period, createdAt: now, refreshedAt: now };
+                        state = { key: query.key, entry, view: [], persist: true, gen };
+                    }
+                    cacheRef.current = state;
+
+                    // Read ahead until there is a card to show.
                     for (let tries = 0; tries < MAX_EMPTY_PAGES; tries++) {
+                        if (state.view.some(p => p.items.length)) break;
+                        if (state.view.length && !cursor) break;
                         const page = await fetchPage(query, cursor);
                         if (gen !== searchGen.current) return;
-                        const items = flattenPage(page.items, query.red, seenIdsRef.current);
-                        cursor = page.nextCursor;
-                        if (items.length) {
-                            setSections([makeSection(items, sortBy, gen, null, cursor, query.period)]);
-                            break;
-                        }
-                        if (!cursor) break;
+                        // A repeated cursor would loop forever; treat it as the end.
+                        const next = page.nextCursor && page.nextCursor !== cursor ? page.nextCursor : null;
+                        addPage(state, { items: flattenPage(page.items, query.red, seenIdsRef.current), ids: page.items.map(m => m.id), next });
+                        cursor = next;
                     }
+                    const entry = state.entry;
+                    setSections(buildSections(state.view, sortBy, gen, period));
                     setNextCursor(cursor);
+                    saveSearchCache(query.key, entry);
+                    if (reuse.count && now - entry.refreshedAt >= CACHE_REFRESH_MS) refreshHead(query, gen);
                 } catch (err) {
                     if (gen !== searchGen.current) return;
                     setError(err.message || 'Failed to fetch models');
@@ -543,11 +769,17 @@
                     const page = await fetchPage(query, nextCursor);
                     if (gen !== searchGen.current) return;
                     const items = flattenPage(page.items, query.red, seenIdsRef.current);
-                    if (items.length) {
-                        setSections(prev => [...prev, makeSection(items, sortBy, gen, prev.at(-1) || null, page.nextCursor, query.period)]);
-                    }
                     // A repeated cursor would loop forever; treat it as the end.
-                    setNextCursor(page.nextCursor && page.nextCursor !== nextCursor ? page.nextCursor : null);
+                    const next = page.nextCursor && page.nextCursor !== nextCursor ? page.nextCursor : null;
+                    if (items.length) {
+                        setSections(prev => [...prev, makeSection(items, sortBy, gen, prev.at(-1) || null, next, query.period)]);
+                    }
+                    const state = cacheRef.current;
+                    if (state && state.gen === gen) {
+                        addPage(state, { items, ids: page.items.map(m => m.id), next });
+                        if (state.persist) saveSearchCache(state.key, state.entry);
+                    }
+                    setNextCursor(next);
                 } catch (err) {
                     if (gen === searchGen.current) setLoadMoreError(err.message || 'Failed to load more models');
                 } finally {
